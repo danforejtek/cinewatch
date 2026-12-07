@@ -1,12 +1,17 @@
+// Hlídač nových termínů: Duna: část třetí, IMAX 70mm, Cinema City Flora,
+// pouze původní anglické znění s českými titulky. Notifikace přes ntfy.
+// Spuštění: NTFY_TOPIC=moje-tajne-tema node watch.mts   (Node 24+, bez závislostí)
+
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 const env = process.env;
 const API_BASE = env.API_BASE ?? "https://www.cinemacity.cz/cz/data-api-service/v1/quickbook/10101";
 const CINEMA_ID = env.CINEMA_ID ?? "1052"; // Praha Flora
-const FILM_PATTERN = new RegExp(env.FILM_PATTERN ?? "duna.*treti", "i");
+const FILM_PATTERN = new RegExp(env.FILM_PATTERN ?? "duna.*treti", "i"); // bez diakritiky
 const AUDITORIUM_PATTERN = new RegExp(env.AUDITORIUM_PATTERN ?? "imax", "i");
-const REQUIRED_ATTR = env.REQUIRED_ATTR ?? "70-mm";
+const REQUIRED_ATTR = env.REQUIRED_ATTR ?? "70-mm"; // prázdný řetězec = nevyžadovat
+const HALL_CAPACITY = Number(env.HALL_CAPACITY ?? 385); // IMAX VOLVO, 0 = hlásit jen procenta
 const HORIZON_DAYS = Number(env.HORIZON_DAYS ?? 365);
 const REQUEST_DELAY_MS = Number(env.REQUEST_DELAY_MS ?? 250);
 const STATE_FILE = env.STATE_FILE ?? "state/seen.json";
@@ -23,11 +28,12 @@ interface Film {
 interface FilmEvent {
   id: string;
   filmId: string;
-  eventDateTime: string;
+  eventDateTime: string; // lokální čas kina, např. 2026-12-21T19:00:00
   attributeIds: string[];
   auditorium: string;
   bookingLink: string;
   soldOut: boolean;
+  availabilityRatio?: number; // podíl volných míst, 0–1
   languages?: { original?: string[]; dubbed?: string[]; subtitles?: string[] };
 }
 
@@ -60,7 +66,7 @@ function isEnglishWithCzechSubtitles(e: FilmEvent): boolean {
   if (l?.original?.length) {
     return l.original.includes("en") && !l.dubbed?.length && !!l.subtitles?.includes("cs");
   }
-
+  // Záloha, pokud pole languages chybí.
   const a = e.attributeIds;
   return a.includes("first-subbed-lang-cs") && !a.some((x) => x.startsWith("dubbed"));
 }
@@ -75,14 +81,24 @@ function matches(e: FilmEvent, filmIds: Set<string>): boolean {
 }
 
 function formatWhen(dt: string): string {
-  const d = new Date(`${dt}Z`);
+  const d = new Date(`${dt}Z`); // čas je už lokální, formátujeme jej jako UTC
   const day = new Intl.DateTimeFormat("cs-CZ", { weekday: "short", day: "numeric", month: "numeric", timeZone: "UTC" }).format(d);
   return `${day} ${dt.slice(11, 16)}`;
 }
 
+function formatSeats(e: FilmEvent): string {
+  if (e.soldOut) return " · vyprodáno";
+  const ratio = e.availabilityRatio;
+  if (typeof ratio !== "number") return "";
+  // API vrací jen podíl. Počet míst je dopočet z kapacity sálu, proto "~".
+  return HALL_CAPACITY > 0
+    ? ` · ~${Math.round(ratio * HALL_CAPACITY)} volných`
+    : ` · ${Math.round(ratio * 100)} % volných`;
+}
+
 async function notify(events: FilmEvent[], filmLink: string | undefined): Promise<void> {
   const MAX_LINES = 25;
-  const lines = events.slice(0, MAX_LINES).map((e) => `${formatWhen(e.eventDateTime)}${e.soldOut ? " (vyprodáno)" : ""}`);
+  const lines = events.slice(0, MAX_LINES).map((e) => `${formatWhen(e.eventDateTime)}${formatSeats(e)}`);
   if (events.length > MAX_LINES) lines.push(`… a dalších ${events.length - MAX_LINES}`);
 
   const firstFree = events.find((e) => !e.soldOut) ?? events[0];
@@ -145,6 +161,7 @@ async function main(): Promise<void> {
   console.log(`Dnů: ${dates.length}, odpovídajících projekcí: ${found.length}, nových: ${fresh.length}`);
   if (fresh.length === 0) return;
 
+  // Stav se uloží až po úspěšné notifikaci. Při chybě se termíny ohlásí příště znovu.
   await notify(fresh, filmLink);
 
   const cutoff = isoDate(new Date(today.getTime() - 2 * 86_400_000));
